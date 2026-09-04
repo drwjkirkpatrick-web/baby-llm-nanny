@@ -289,6 +289,176 @@ def _fix_debug_print(code: str) -> str:
 
 
 # ═══════════════════════════════════════════════════════════════════════
+# HTML5 Game Generation Errors (DeepSeek R1 7B Q2_K — discovered Sep 2026)
+# Observed across 4 incremental runs of Flippybit Extreme (Flappy Bird clone)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _detect_web_audio_hallucination(code: str) -> bool:
+    """Detect 'new Web Audio()' — a Q2_K hallucination. Should be 'new AudioContext()'."""
+    return bool(re.search(r"new\s+Web\s+Audio\s*\(\)", code, re.IGNORECASE))
+
+
+def _fix_web_audio_hallucination(code: str) -> str:
+    """Replace 'new Web Audio()' with proper AudioContext constructor."""
+    code = re.sub(
+        r"new\s+Web\s+Audio\s*\(\)",
+        "new (window.AudioContext || window.webkitAudioContext)()",
+        code,
+        flags=re.IGNORECASE,
+    )
+    # Also fix bare 'Web Audio()' calls
+    code = re.sub(
+        r"Web\s+Audio\s*\(\)",
+        "(window.AudioContext || window.webkitAudioContext)()",
+        code,
+    )
+    return code
+
+
+def _detect_css_units_in_js(code: str) -> bool:
+    """Detect CSS units (px, em, rem) used as JS numeric arguments — e.g. ctx.arc(..., 10px, ...)."""
+    # Look for px/em/rem after numbers inside function call arguments
+    return bool(re.search(r"\b\d+(?:\.\d+)?(?:px|em|rem)\b", code))
+
+
+def _fix_css_units_in_js(code: str) -> str:
+    """Strip CSS units from JS numeric literals — '10px' -> '10'."""
+    code = re.sub(r"(\d+(?:\.\d+)?)(px|em|rem)\b", r"\1", code)
+    return code
+
+
+def _detect_prose_in_function(code: str) -> bool:
+    """Detect raw English prose inside a JS function body — model wrote description instead of code."""
+    # Pattern: a line inside a function that looks like a sentence, not code
+    lines = code.split("\n")
+    in_func = False
+    for line in lines:
+        stripped = line.strip()
+        if re.match(r"function\s+\w+", stripped) or stripped.endswith("{"):
+            in_func = True
+        if in_func and stripped:
+            # Prose: starts with lowercase word, has spaces, ends with period, no JS syntax
+            if (re.match(r"^[a-z]+ [a-z]+ ", stripped)
+                and stripped.endswith(".")
+                and not any(c in stripped for c in "=;(){}[]<>&|!+*/")
+                and not stripped.startswith(("//", "if ", "for ", "while ", "return ", "var ", "let ", "const "))):
+                return True
+    return False
+
+
+def _fix_prose_in_function(code: str) -> str:
+    """Comment out prose lines inside JS functions."""
+    lines = code.split("\n")
+    in_func = False
+    new_lines = []
+    for line in lines:
+        stripped = line.strip()
+        if re.match(r"function\s+\w+", stripped) or stripped.endswith("{"):
+            in_func = True
+        if in_func and stripped:
+            if (re.match(r"^[a-z]+ [a-z]+ ", stripped)
+                and stripped.endswith(".")
+                and not any(c in stripped for c in "=;(){}[]<>&|!+*/")
+                and not stripped.startswith(("//", "if ", "for ", "while ", "return ", "var ", "let ", "const "))):
+                indent = line[:len(line) - len(line.lstrip())]
+                new_lines.append(f"{indent}// {stripped}")
+                continue
+        new_lines.append(line)
+    return "\n".join(new_lines)
+
+
+def _detect_semicolon_in_object(code: str) -> bool:
+    """Detect semicolons instead of commas in JS object literals — e.g. {speed: 3; } should be {speed: 3, }."""
+    # Pattern: property: value; inside braces (should be comma)
+    return bool(re.search(r"[\w]+\s*:\s*[^;{}\n]+;", code) and "{" in code)
+
+
+def _fix_semicolon_in_object(code: str) -> str:
+    """Replace semicolons with commas in object literal property assignments."""
+    # Only replace within object literals (between { and })
+    def fix_object(m):
+        body = m.group(0)
+        # Replace ; at end of property lines with ,
+        body = re.sub(r"(\w+\s*:\s*[^;{}\n]+);", r"\1,", body)
+        return body
+    code = re.sub(r"\{[^{}]*\}", fix_object, code)
+    return code
+
+
+def _detect_duplicate_functions(code: str) -> bool:
+    """Detect duplicate function definitions — the #1 failure in modular LLM code assembly."""
+    from collections import Counter
+    funcs = re.findall(r"function\s+(\w+)\s*\(", code)
+    dupes = {k: v for k, v in Counter(funcs).items() if v > 1}
+    return len(dupes) > 0
+
+
+def _fix_duplicate_functions(code: str) -> str:
+    """Keep only the last definition of each duplicate function (JS last-wins behavior)."""
+    func_pattern = re.compile(r"function\s+(\w+)\s*\([^)]*\)\s*\{", re.MULTILINE)
+    matches = list(func_pattern.finditer(code))
+    
+    # Find which functions are duplicated
+    from collections import Counter
+    func_names = [m.group(1) for m in matches]
+    dupes = {k for k, v in Counter(func_names).items() if v > 1}
+    
+    if not dupes:
+        return code
+    
+    # For each duplicate, keep only the last occurrence
+    # Find function bodies by matching braces
+    result = code
+    for func_name in dupes:
+        positions = [m.start() for m in matches if m.group(1) == func_name]
+        # Keep last, remove earlier ones
+        for pos in reversed(positions[:-1]):
+            # Find the matching closing brace
+            brace_count = 0
+            end = pos
+            for i in range(pos, len(result)):
+                if result[i] == '{':
+                    brace_count += 1
+                elif result[i] == '}':
+                    brace_count -= 1
+                    if brace_count == 0:
+                        end = i + 1
+                        break
+            # Remove this function (and any preceding whitespace/newline)
+            start = pos
+            while start > 0 and result[start - 1] in ' \t\n':
+                start -= 1
+            result = result[:start] + result[end:]
+            # Re-find matches since positions shifted
+            matches = list(func_pattern.finditer(result))
+            break  # Restart for this function
+    
+    return result
+
+
+def _detect_multiple_script_tags(code: str) -> bool:
+    """Detect multiple <script> tags — breaks JS execution in assembled HTML."""
+    return code.count("<script") > 1
+
+
+def _fix_multiple_script_tags(code: str) -> str:
+    """Merge content from multiple <script> tags into a single one."""
+    # Extract all script contents
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", code, re.DOTALL)
+    if len(scripts) <= 1:
+        return code
+    merged_js = "\n\n".join(s.strip() for s in scripts)
+    # Remove all script tags and their content
+    code = re.sub(r"<script[^>]*>.*?</script>", "", code, flags=re.DOTALL)
+    # Insert single script before </body> or at end
+    if "</body>" in code:
+        code = code.replace("</body>", f"<script>\n{merged_js}\n</script>\n</body>")
+    else:
+        code = code + f"\n<script>\n{merged_js}\n</script>\n</html>"
+    return code
+
+
+# ═══════════════════════════════════════════════════════════════════════
 # The curated error database
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -362,6 +532,49 @@ ERROR_DATABASE: list[ErrorPattern] = [
         affected_prompts=["pi-garage-state-machine", "pi-full-controller"],
         detect=_detect_state_skip,
         fix=_fix_state_skip,
+    ),
+    # ── HTML5 Game Generation Errors (DeepSeek R1 7B Q2_K) ──
+    ErrorPattern(
+        id="web-audio-hallucination",
+        description="Model writes 'new Web Audio()' instead of 'new AudioContext()' — Q2_K hallucination",
+        affected_prompts=["html-game-core"],
+        detect=_detect_web_audio_hallucination,
+        fix=_fix_web_audio_hallucination,
+    ),
+    ErrorPattern(
+        id="css-units-in-js",
+        description="CSS units (10px) used as JS numeric arguments — e.g. ctx.arc(..., 10px, ...)",
+        affected_prompts=["html-game-visuals"],
+        detect=_detect_css_units_in_js,
+        fix=_fix_css_units_in_js,
+    ),
+    ErrorPattern(
+        id="prose-in-function",
+        description="Raw English prose inside a JS function body instead of code",
+        affected_prompts=["html-game-core"],
+        detect=_detect_prose_in_function,
+        fix=_fix_prose_in_function,
+    ),
+    ErrorPattern(
+        id="semicolon-in-object",
+        description="Semicolons instead of commas in JS object literals — {speed: 3; } should be {speed: 3, }",
+        affected_prompts=["html-game-core"],
+        detect=_detect_semicolon_in_object,
+        fix=_fix_semicolon_in_object,
+    ),
+    ErrorPattern(
+        id="duplicate-functions",
+        description="Duplicate function definitions — #1 failure in modular LLM code assembly (last wins in JS)",
+        affected_prompts=["html-game-assembly"],
+        detect=_detect_duplicate_functions,
+        fix=_fix_duplicate_functions,
+    ),
+    ErrorPattern(
+        id="multiple-script-tags",
+        description="Multiple <script> tags in assembled HTML — first </script> kills all subsequent JS",
+        affected_prompts=["html-game-assembly"],
+        detect=_detect_multiple_script_tags,
+        fix=_fix_multiple_script_tags,
     ),
 ]
 
