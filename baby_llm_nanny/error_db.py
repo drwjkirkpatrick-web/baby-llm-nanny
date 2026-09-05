@@ -316,15 +316,37 @@ def _fix_web_audio_hallucination(code: str) -> str:
 
 
 def _detect_css_units_in_js(code: str) -> bool:
-    """Detect CSS units (px, em, rem) used as JS numeric arguments — e.g. ctx.arc(..., 10px, ...)."""
-    # Look for px/em/rem after numbers inside function call arguments
-    return bool(re.search(r"\b\d+(?:\.\d+)?(?:px|em|rem)\b", code))
+    """Detect CSS units (px, em, rem) used as bare JS numeric arguments — e.g. ctx.arc(..., 10px, ...).
+
+    IMPORTANT: Must NOT fire on units inside string literals — ctx.font = "14px monospace" is valid.
+    Only flags bare numeric literals with units (not in quotes) used as function arguments.
+    """
+    # Strip string literals (single and double quoted) to avoid matching inside them
+    code_no_strings = re.sub(r'(["\'])(?:(?!\1).)*\1', '""', code)
+    # Now look for px/em/rem after numbers that are NOT inside strings
+    return bool(re.search(r"\b\d+(?:\.\d+)?(?:px|em|rem)\b", code_no_strings))
 
 
 def _fix_css_units_in_js(code: str) -> str:
-    """Strip CSS units from JS numeric literals — '10px' -> '10'."""
-    code = re.sub(r"(\d+(?:\.\d+)?)(px|em|rem)\b", r"\1", code)
-    return code
+    """Strip CSS units from bare JS numeric literals — '10px' -> '10'.
+
+    IMPORTANT: Must NOT alter units inside string literals — ctx.font = "14px monospace" is valid.
+    Only strips units from bare numeric tokens (not in quotes).
+    """
+    # Protect string literals with placeholders
+    strings = []
+    def _stash_str(m):
+        strings.append(m.group(0))
+        return f"__NANNY_STR_{len(strings) - 1}__"
+    protected = re.sub(r'(["\'])(?:(?!\1).)*\1', _stash_str, code)
+
+    # Strip units from bare numeric literals
+    protected = re.sub(r"(\d+(?:\.\d+)?)(px|em|rem)\b", r"\1", protected)
+
+    # Restore string literals
+    for i, s in enumerate(strings):
+        protected = protected.replace(f"__NANNY_STR_{i}__", s)
+    return protected
 
 
 def _detect_prose_in_function(code: str) -> bool:
@@ -368,21 +390,48 @@ def _fix_prose_in_function(code: str) -> str:
 
 
 def _detect_semicolon_in_object(code: str) -> bool:
-    """Detect semicolons instead of commas in JS object literals — e.g. {speed: 3; } should be {speed: 3, }."""
+    """Detect semicolons instead of commas in JS object literals — e.g. {speed: 3; } should be {speed: 3, }.
+
+    IMPORTANT: Must NOT fire inside <style> blocks — CSS uses semicolons correctly.
+    The Q2_K bug this targets is JS objects like {speed: 3; } which should be {speed: 3, }.
+    """
+    # Strip CSS <style> blocks to prevent false positives on valid CSS
+    code_no_css = re.sub(r"<style[^>]*>.*?</style>", "", code, flags=re.DOTALL)
     # Pattern: property: value; inside braces (should be comma)
-    return bool(re.search(r"[\w]+\s*:\s*[^;{}\n]+;", code) and "{" in code)
+    # Only match if there's a { on the same or nearby line (JS object context)
+    return bool(re.search(r"[\w]+\s*:\s*[^;{}\n]+;", code_no_css) and "{" in code_no_css)
 
 
 def _fix_semicolon_in_object(code: str) -> str:
-    """Replace semicolons with commas in object literal property assignments."""
+    """Replace semicolons with commas in JS object literal property assignments.
+
+    IMPORTANT: Only operates on JS code, never on CSS <style> blocks.
+    """
+    import re as _re
+
+    # Protect <style> blocks by replacing them with placeholders
+    style_blocks = []
+
+    def _stash(m):
+        style_blocks.append(m.group(0))
+        return f"__NANNY_STYLE_{len(style_blocks) - 1}__"
+
+    protected = _re.sub(r"<style[^>]*>.*?</style>", _stash, code, flags=_re.DOTALL)
+
     # Only replace within object literals (between { and })
     def fix_object(m):
         body = m.group(0)
         # Replace ; at end of property lines with ,
         body = re.sub(r"(\w+\s*:\s*[^;{}\n]+);", r"\1,", body)
         return body
-    code = re.sub(r"\{[^{}]*\}", fix_object, code)
-    return code
+
+    protected = re.sub(r"\{[^{}]*\}", fix_object, protected)
+
+    # Restore <style> blocks
+    for i, sb in enumerate(style_blocks):
+        protected = protected.replace(f"__NANNY_STYLE_{i}__", sb)
+
+    return protected
 
 
 def _detect_duplicate_functions(code: str) -> bool:
